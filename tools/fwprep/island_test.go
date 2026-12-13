@@ -5,6 +5,7 @@ package main
 import (
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,5 +210,227 @@ func TestIslandNotAPhone(t *testing.T) {
 	}, 0o600)
 	if err := applyIsland(root, true); err == nil {
 		t.Fatal("an iPad's cache was taken")
+	}
+}
+
+// An explicitly disabled SpringBoard fill preference is set to true while the island is on,
+// and restored to false when turned off (not removed and not left true).
+func TestIslandExistingFillFalse(t *testing.T) {
+	root := islandRoot(t, true)
+	writeTestPlist(t, filepath.Join(root, springBoardPrefs), map[string]any{
+		"SBUserSetting": true,
+		islandFillOnGPU: false,
+	}, 0o600)
+	if err := applyIsland(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPlist(t, filepath.Join(root, springBoardPrefs))[islandFillOnGPU]; got != true {
+		t.Fatalf("on: fill %v, want true", got)
+	}
+	if err := applyIsland(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs := readPlist(t, filepath.Join(root, springBoardPrefs))
+	v, ok := prefs[islandFillOnGPU]
+	if !ok || v != false {
+		t.Fatalf("off: fill present=%v value=%v, want false", ok, v)
+	}
+	if prefs["SBUserSetting"] != true {
+		t.Fatal("the user's SpringBoard setting was lost")
+	}
+}
+
+// Pre-existing DeviceSupportsDynamicIsland answers (absent, false, true) are restored
+// faithfully across an on/off cycle.
+func TestIslandExistingGestaltAnswer(t *testing.T) {
+	cases := []struct {
+		name    string
+		present bool
+		initial bool
+	}{
+		{name: "absent", present: false},
+		{name: "false", present: true, initial: false},
+		{name: "true", present: true, initial: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := islandRoot(t, true)
+			if tc.present {
+				cache := readPlist(t, filepath.Join(root, gestaltCache))
+				cache["CacheExtra"].(map[string]any)[gestaltIsland] = tc.initial
+				writeTestPlist(t, filepath.Join(root, gestaltCache), cache, 0o600)
+			}
+			if err := applyIsland(root, true); err != nil {
+				t.Fatal(err)
+			}
+			sub, island, _ := islandAnswers(t, root)
+			if sub != islandSubType || island != true {
+				t.Fatalf("on: subtype %d, island %v", sub, island)
+			}
+			if err := applyIsland(root, false); err != nil {
+				t.Fatal(err)
+			}
+			extra := readPlist(t, filepath.Join(root, gestaltCache))["CacheExtra"].(map[string]any)
+			if got := extra[gestaltArtwork].(map[string]any)[artworkSubType].(uint64); got != 2532 {
+				t.Fatalf("off: subtype %d, want 2532", got)
+			}
+			v, ok := extra[gestaltIsland]
+			if ok != tc.present || (tc.present && v != tc.initial) {
+				t.Fatalf("off: island present=%v value=%v, want present=%v value=%v", ok, v, tc.present, tc.initial)
+			}
+		})
+	}
+}
+
+// On first enable the restoration stamp is persisted before either guest plist is written.
+func TestIslandStampBeforeWrites(t *testing.T) {
+	root := islandRoot(t, true)
+	var order []string
+	orig := writeIslandFile
+	t.Cleanup(func() { writeIslandFile = orig })
+	writeIslandFile = func(path string, data []byte, mode os.FileMode) error {
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			rel = path
+		}
+		order = append(order, rel)
+		return orig(path, data, mode)
+	}
+	if err := applyIsland(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 3 || order[0] != islandStamp {
+		t.Fatalf("write order %v, want %s first", order, islandStamp)
+	}
+}
+
+// If SpringBoard's plist cannot be decoded after reading a valid MobileGestalt cache,
+// neither the cache nor the stamp is written, and disabling leaves the original answers intact.
+func TestIslandSpringBoardDecodeFailure(t *testing.T) {
+	root := islandRoot(t, true)
+	before, err := os.ReadFile(filepath.Join(root, gestaltCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, springBoardPrefs), []byte("not a plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyIsland(root, true); err == nil {
+		t.Fatal("expected SpringBoard decode failure")
+	}
+	after, err := os.ReadFile(filepath.Join(root, gestaltCache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("MobileGestalt cache was modified despite SpringBoard failure")
+	}
+	if _, err := os.Stat(filepath.Join(root, islandStamp)); !os.IsNotExist(err) {
+		t.Fatal("stamp created despite validation failure")
+	}
+	if err := applyIsland(root, false); err != nil {
+		t.Fatal(err)
+	}
+	extra := readPlist(t, filepath.Join(root, gestaltCache))["CacheExtra"].(map[string]any)
+	if got := extra[gestaltArtwork].(map[string]any)[artworkSubType].(uint64); got != 2532 {
+		t.Fatalf("subtype %d, want 2532", got)
+	}
+	if _, ok := extra[gestaltIsland]; ok {
+		t.Fatal("DeviceSupportsDynamicIsland present after failed enable")
+	}
+}
+
+// If writing SpringBoard's defaults fails after MobileGestalt's cache is updated, the stamp
+// is already on disk so disabling restores the original answers and retrying enable keeps them.
+func TestIslandPartialEnableWriteFailure(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		name := "disable"
+		if retry {
+			name = "retry_then_disable"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := islandRoot(t, true)
+			sbPath := filepath.Join(root, springBoardPrefs)
+			failSB := true
+			orig := writeIslandFile
+			t.Cleanup(func() { writeIslandFile = orig })
+			writeIslandFile = func(path string, data []byte, mode os.FileMode) error {
+				if failSB && path == sbPath {
+					return errors.New("no space left on device")
+				}
+				return orig(path, data, mode)
+			}
+
+			if err := applyIsland(root, true); err == nil {
+				t.Fatal("expected SpringBoard write failure")
+			}
+			if _, err := os.Stat(filepath.Join(root, islandStamp)); err != nil {
+				t.Fatalf("stamp missing after partial enable: %v", err)
+			}
+			if sub, island, fill := islandAnswers(t, root); sub != islandSubType || island != true || fill != nil {
+				t.Fatalf("after partial enable: subtype %d, island %v, fill %v", sub, island, fill)
+			}
+
+			if retry {
+				failSB = false
+				if err := applyIsland(root, true); err != nil {
+					t.Fatalf("retry enable: %v", err)
+				}
+				if sub, island, fill := islandAnswers(t, root); sub != islandSubType || island != true || fill != true {
+					t.Fatalf("after retry: subtype %d, island %v, fill %v", sub, island, fill)
+				}
+			}
+
+			// Even if SpringBoard remained unwritable in the non-retry path, disable has
+			// nothing to write to SpringBoard and still restores MobileGestalt's cache.
+			if err := applyIsland(root, false); err != nil {
+				t.Fatalf("disable: %v", err)
+			}
+			if sub, island, fill := islandAnswers(t, root); sub != 2532 || island != nil || fill != nil {
+				t.Fatalf("after disable: subtype %d, island %v, fill %v", sub, island, fill)
+			}
+			if _, err := os.Stat(filepath.Join(root, islandStamp)); !os.IsNotExist(err) {
+				t.Fatal("stamp left behind after restore")
+			}
+		})
+	}
+}
+
+// If disabling fails partway through, the stamp stays on disk so a later run finishes restoring.
+func TestIslandPartialDisableWriteFailure(t *testing.T) {
+	root := islandRoot(t, true)
+	if err := applyIsland(root, true); err != nil {
+		t.Fatal(err)
+	}
+	sbPath := filepath.Join(root, springBoardPrefs)
+	failSB := true
+	orig := writeIslandFile
+	t.Cleanup(func() { writeIslandFile = orig })
+	writeIslandFile = func(path string, data []byte, mode os.FileMode) error {
+		if failSB && path == sbPath {
+			return errors.New("no space left on device")
+		}
+		return orig(path, data, mode)
+	}
+
+	if err := applyIsland(root, false); err == nil {
+		t.Fatal("expected SpringBoard write failure on disable")
+	}
+	if _, err := os.Stat(filepath.Join(root, islandStamp)); err != nil {
+		t.Fatalf("stamp removed despite incomplete restore: %v", err)
+	}
+	if sub, island, fill := islandAnswers(t, root); sub != 2532 || island != nil || fill != true {
+		t.Fatalf("after partial disable: subtype %d, island %v, fill %v", sub, island, fill)
+	}
+
+	failSB = false
+	if err := applyIsland(root, false); err != nil {
+		t.Fatalf("retry disable: %v", err)
+	}
+	if sub, island, fill := islandAnswers(t, root); sub != 2532 || island != nil || fill != nil {
+		t.Fatalf("after retry disable: subtype %d, island %v, fill %v", sub, island, fill)
+	}
+	if _, err := os.Stat(filepath.Join(root, islandStamp)); !os.IsNotExist(err) {
+		t.Fatal("stamp left behind after completed restore")
 	}
 }
