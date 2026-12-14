@@ -16,8 +16,6 @@ final class PhoneDisplay {
     static final String ISLAND = "island";
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
-    /** An iPhone 14 Pro's panel: 393 x 852 points at 3x, 460 ppi, the island's artwork (2556). */
-    static final String ISLAND_PANEL = "1179x2556@460";
     final int points, quality, scale, heightPoints, width, height;
     final boolean island;
 
@@ -81,17 +79,25 @@ final class PhoneDisplay {
         return points * 6 / 5 * 2;
     }
 
-    private PhoneDisplay() {
+    private PhoneDisplay(boolean islandMark, int screenWidth, int screenHeight) {
+        int shortSide = Math.min(screenWidth, screenHeight), longSide = Math.max(screenWidth, screenHeight);
         points = 393;
         quality = scale = 3;
-        heightPoints = 852;
-        width = 1179;
-        height = 2556;
+        // An iPhone 14 Pro's 393 x 852 points, made as tall as this screen (even, at most 12:5).
+        int hp = shortSide > 0 ? 2 * Math.round(393 * ((float) longSide / shortSide) / 2f) : 852;
+        heightPoints = Math.max(852, Math.min(maxHeight(393), hp));
+        width = 393 * 3;
+        height = heightPoints * 3;
         island = true;
     }
 
-    /** The Dynamic Island's display: an iPhone 14 Pro's, whatever the interface size chosen. */
-    static PhoneDisplay island() { return new PhoneDisplay(); }
+    /**
+     * The Dynamic Island's display: an iPhone 14 Pro's width and artwork, as tall as this screen
+     * (0 for the iPhone's own shape), whatever the interface size chosen.
+     */
+    static PhoneDisplay island(int screenWidth, int screenHeight) {
+        return new PhoneDisplay(true, screenWidth, screenHeight);
+    }
 
     String spec() { return mode() + "@" + scale; }
 
@@ -100,7 +106,7 @@ final class PhoneDisplay {
      * sizes (the iPhone 14's shape), so it is the panel itself.
      */
     String[] kernelArgs() {
-        return island ? new String[]{"--panel", ISLAND_PANEL} : new String[]{"--phone-display", spec()};
+        return island ? new String[]{"--panel", mode() + "@460"} : new String[]{"--phone-display", spec()};
     }
 
     PhoneDisplay effective(java.util.List<String> args) {

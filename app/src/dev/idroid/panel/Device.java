@@ -164,6 +164,8 @@ enum Device {
         // Read once a boot, so that the kernel and the GPU take the same resolution.
         android.os.PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(android.os.PowerManager.class) : null;
         android.util.DisplayMetrics dm = screenMetrics(c);
+        if (prefs.getBoolean(PhoneDisplay.ISLAND, false))
+            return PhoneDisplay.island(dm.widthPixels, dm.heightPixels);
         return new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), quality, power != null && power.isPowerSaveMode(),
                 dm.widthPixels, dm.heightPixels);
     }
