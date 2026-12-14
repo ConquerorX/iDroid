@@ -411,16 +411,28 @@ public final class MainActivity extends Activity {
      *  notification gestures leave the swipes to iOS. */
     static final String IOS_MODE = "ios-mode";
 
-    /** Pins or unpins as the setting says. From onResume only: after the person unpins by
-     *  hand, the app stays unpinned until it is left and opened again. */
+    /** Left for Home or another app, not only behind the lock screen: the next opening pins. */
+    private void forgetPinIfLeft() {
+        if (getSystemService(android.os.PowerManager.class).isInteractive()
+                && !getSystemService(android.app.KeyguardManager.class).isKeyguardLocked())
+            pinAsked = false;
+    }
+
+    /** Whether the app has asked to be pinned since it was last left. Unpinning by hand locks
+     *  the phone on some systems; unlocking it must not pin the app again. */
+    private boolean pinAsked;
+
+    /** Pins or unpins as the setting says: pins once each time the app is opened. */
     private void applyIosMode() {
         boolean on = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(IOS_MODE, false);
         android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
         int state = am.getLockTaskModeState();
         try {
-            if (on && state == android.app.ActivityManager.LOCK_TASK_MODE_NONE && !isInPictureInPictureMode())
+            if (on && !pinAsked && state == android.app.ActivityManager.LOCK_TASK_MODE_NONE
+                    && !isInPictureInPictureMode()) {
                 startLockTask();
-            else if (!on && state == android.app.ActivityManager.LOCK_TASK_MODE_PINNED)
+                pinAsked = true;
+            } else if (!on && state == android.app.ActivityManager.LOCK_TASK_MODE_PINNED)
                 stopLockTask();
         } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "cannot change screen pinning", e);
@@ -879,6 +891,7 @@ public final class MainActivity extends Activity {
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);
         super.onStop();
+        forgetPinIfLeft();
     }
 
     @Override
