@@ -81,7 +81,8 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
+    # Fork: with the variable IOS_FROM_RUN, take that upstream run's Mac-built parts instead.
+    if: needs.ios-kept.outputs.hit != 'true' && vars.IOS_FROM_RUN == ''
     runs-on: xcode-27
     timeout-minutes: 30
     env:
@@ -244,6 +245,9 @@ jobs:
         with:
           name: ios
           path: build/ios
+          repository: ${{ vars.IOS_FROM_RUN != '' && 'tiann/iDroid' || github.repository }}
+          run-id: ${{ vars.IOS_FROM_RUN || github.run_id }}
+          github-token: ${{ github.token }}
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
         with:
