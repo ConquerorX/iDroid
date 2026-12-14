@@ -12,9 +12,14 @@ package dev.idroid.panel;
  */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
+    /** Settings' Dynamic Island (experimental): the panel is an iPhone 14 Pro's, and fwprep island. */
+    static final String ISLAND = "island";
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
+    /** An iPhone 14 Pro's panel: 393 x 852 points at 3x, 460 ppi, the island's artwork (2556). */
+    static final String ISLAND_PANEL = "1179x2556@460";
     final int points, quality, scale, heightPoints, width, height;
+    final boolean island;
 
     /** The iPhone's own shape (no screen to follow). */
     PhoneDisplay(int requested, int quality) {
@@ -52,6 +57,7 @@ final class PhoneDisplay {
         heightPoints = hp;
         width = points * scale;
         height = heightPoints * scale;
+        island = false;
     }
 
     /** Exactly these, already checked (parse). */
@@ -62,6 +68,7 @@ final class PhoneDisplay {
         this.heightPoints = heightPoints;
         width = points * scale;
         height = heightPoints * scale;
+        island = false;
     }
 
     /** The iPhone 13's shape (390 x 844) at this width, rounded in points to an even number. */
@@ -74,16 +81,32 @@ final class PhoneDisplay {
         return points * 6 / 5 * 2;
     }
 
+    private PhoneDisplay() {
+        points = 393;
+        quality = scale = 3;
+        heightPoints = 852;
+        width = 1179;
+        height = 2556;
+        island = true;
+    }
+
+    /** The Dynamic Island's display: an iPhone 14 Pro's, whatever the interface size chosen. */
+    static PhoneDisplay island() { return new PhoneDisplay(); }
+
     String spec() { return mode() + "@" + scale; }
 
     /**
-     * The display ikernel.args asks for (its last --phone-display), else this one; null for the
-     * standard one, and where ikernel.args gives its own --panel (which ikernel would otherwise
-     * replace with this) for one the settings leave to the boot: AUTO quality, or the default
-     * size and quality, whose shape only follows the screen.
+     * ikernel's options for this display: the island's panel is not one of --phone-display's
+     * sizes (the iPhone 14's shape), so it is the panel itself.
      */
+    String[] kernelArgs() {
+        return island ? new String[]{"--panel", ISLAND_PANEL} : new String[]{"--phone-display", spec()};
+    }
+
     PhoneDisplay effective(java.util.List<String> args) {
         int i = args.lastIndexOf("--phone-display");
+        // A display ikernel.args names wins over the island's, as over any other choice.
+        if (island) return i < 0 && !args.contains("--panel") ? this : new PhoneDisplay(390, 3).effective(args);
         if (i < 0 && args.contains("--panel") && (quality == AUTO || (points == 390 && quality == 3))) return null;
         if (i < 0) return standard() ? null : this;
         PhoneDisplay asked = i + 1 < args.size() ? parse(args.get(i + 1)) : null;
@@ -116,6 +139,6 @@ final class PhoneDisplay {
         return cache.delete() || !cache.exists();
     }
 
-    boolean standard() { return points == 390 && scale == 3 && heightPoints == stockHeight(390); }
+    boolean standard() { return !island && points == 390 && scale == 3 && heightPoints == stockHeight(390); }
     String mode() { return width + "x" + height; }
 }
