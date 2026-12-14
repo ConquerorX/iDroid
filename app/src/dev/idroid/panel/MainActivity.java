@@ -406,6 +406,26 @@ public final class MainActivity extends Activity {
     }
 
     static final String NAV_BAR = "navigation-bar";
+    /** Settings' iOS mode: the app is pinned to the screen, so Android's Home, Recents and
+     *  notification gestures leave the swipes to iOS. */
+    static final String IOS_MODE = "ios-mode";
+
+    /** Pins or unpins as the setting says. From onResume only: after the person unpins by
+     *  hand, the app stays unpinned until it is left and opened again. */
+    private void applyIosMode() {
+        boolean on = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(IOS_MODE, false);
+        android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+        int state = am.getLockTaskModeState();
+        try {
+            if (on && state == android.app.ActivityManager.LOCK_TASK_MODE_NONE && !isInPictureInPictureMode())
+                startLockTask();
+            else if (!on && state == android.app.ActivityManager.LOCK_TASK_MODE_PINNED)
+                stopLockTask();
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
+            android.util.Log.w("iDroid", "cannot change screen pinning", e);
+        }
+    }
+
 
     /**
      * Whether Android's navigation bar stays shown (a phone's setting, off by default): with
@@ -609,6 +629,8 @@ public final class MainActivity extends Activity {
         updatePip();
         WindowBrightness.apply(this);
         applyImmersiveMode();
+        // Once the window is up: the system refuses to pin a task that is not yet in front.
+        getWindow().getDecorView().post(() -> { if (resumed) applyIosMode(); });
     }
 
     @Override

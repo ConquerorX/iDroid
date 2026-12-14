@@ -266,6 +266,12 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // (not inside the switch's own callback)
                     });
         }
+        if (current.ios()) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(g, getString(R.string.settings_ios_mode), getString(R.string.settings_ios_mode_detail),
+                    prefs.getBoolean(MainActivity.IOS_MODE, false),
+                    (button, checked) -> prefs.edit().putBoolean(MainActivity.IOS_MODE, checked).apply());
+        }
         if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
