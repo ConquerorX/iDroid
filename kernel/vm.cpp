@@ -14,6 +14,7 @@
 
 #include <mutex>
 
+#include "identity.h"
 #include "log.h"
 #include "memobj.h"
 #include "shm.h"
@@ -21,11 +22,12 @@
 namespace idroid::vm {
 namespace {
 
-constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
+constexpr uint64_t kMaxPages = (kGuestHiMax - kGuestLo) / kPage;
+uint64_t g_bits[kMaxPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
 
 constexpr int kMaxRoRanges = 256;
 Range g_ro_ranges[kMaxRoRanges];
@@ -69,7 +71,13 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
+  Guard() {
+    while (g_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+    }
+  }
   ~Guard() { g_lock.clear(std::memory_order_release); }
 };
 
@@ -103,25 +111,43 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
   uint64_t end = p + n;
   uint64_t w = p >> 6, w_end = end >> 6;
+  uint64_t delta = 0;
+  auto apply = [&](uint64_t idx, uint64_t mask) {
+    uint64_t old = g_bits[idx];
+    if (v) {
+      uint64_t added = mask & ~old;
+      if (added) {
+        g_bits[idx] = old | mask;
+        delta += static_cast<uint64_t>(__builtin_popcountll(added));
+      }
+    } else {
+      uint64_t removed = mask & old;
+      if (removed) {
+        g_bits[idx] = old & ~mask;
+        delta += static_cast<uint64_t>(__builtin_popcountll(removed));
+      }
+    }
+  };
   if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    return;
+    apply(w, ((1ull << (end - p)) - 1) << (p & 63));
+  } else {
+    if (p & 63) {
+      apply(w, ~0ull << (p & 63));
+      ++w;
+    }
+    const uint64_t fill = v ? ~0ull : 0ull;
+    for (; w < w_end; ++w) {
+      uint64_t old = g_bits[w];
+      if (old != fill) {
+        g_bits[w] = fill;
+        delta += static_cast<uint64_t>(__builtin_popcountll(v ? ~old : old));
+      }
+    }
+    if (end & 63) apply(w_end, (1ull << (end & 63)) - 1);
   }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    ++w;
-  }
-  const uint64_t fill = v ? ~0ull : 0ull;
-  for (; w < w_end; ++w)
-    if (g_bits[w] != fill) g_bits[w] = fill;
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    if (v) { if ((g_bits[w_end] & mask) != mask) g_bits[w_end] |= mask; }
-    else { if (g_bits[w_end] & mask) g_bits[w_end] &= ~mask; }
+  if (delta) {
+    if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
+    else g_used_pages.fetch_sub(delta, std::memory_order_relaxed);
   }
 }
 
@@ -143,25 +169,28 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 }  // namespace
 
 void reserve_all() {
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  if (identity::mac()) g_guest_hi = kGuestHiMac;
+  void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
   if (r != reinterpret_cast<void*>(kGuestLo))
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
-          (unsigned long long)kGuestHi, strerror(errno));
+          (unsigned long long)g_guest_hi, strerror(errno));
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  memobj::bump_maps_gen();
 }
 
 void reset() {
   memobj::reset_local();
-  mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
-  clear_outside_nesting(kGuestLo, kGuestHi);
+  clear_outside_nesting(kGuestLo, g_guest_hi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
+  memobj::bump_maps_gen();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
@@ -177,12 +206,12 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < kGuestHi) {
-    if (any_used(cur, kGuestHi)) {
-      mmap(reinterpret_cast<void*>(cur), kGuestHi - cur, PROT_NONE,
+  if (cur < g_guest_hi) {
+    if (any_used(cur, g_guest_hi)) {
+      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    clear_outside_nesting(cur, kGuestHi);
+    clear_outside_nesting(cur, g_guest_hi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -190,6 +219,7 @@ void reset_keeping(const Range* kept, int nkept) {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
+  memobj::bump_maps_gen();
 }
 
 void set_ro_cache_ranges(const Range* ranges, int nranges) {
@@ -222,6 +252,12 @@ bool is_free(uint64_t addr, uint64_t len) {
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
+}
+
+uint64_t mapped_bytes() {
+  constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
+  uint64_t used = g_used_pages.load(std::memory_order_relaxed);
+  return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
@@ -257,7 +293,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
     return UINT64_MAX;
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
-  uint64_t top = kPages;
+  uint64_t top = (g_guest_hi - kGuestLo) / kPage;
   uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
@@ -291,6 +327,7 @@ void release(uint64_t addr, uint64_t len) {
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   mark(addr, len, false);
+  memobj::bump_maps_gen();
 }
 
 bool is_heap_tag(uint32_t tag) {
@@ -328,22 +365,74 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+  if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, lflags, -1, 0) == MAP_FAILED)
     return 3;
   mark(addr, len, true);
+  memobj::bump_maps_gen();
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
        (unsigned long long)len, flags, prot);
   return 0;
 }
 
+namespace {
+
+// Promotes a private file-backed [addr, addr + len) range into an anonymous private mapping
+// with `target_prot` in one atomic mremap step so concurrent threads executing in the same
+// 16 KiB page never fault and Android SELinux FILE__EXECMOD denials on dirtied app_data_file
+// pages are avoided. Never used on MAP_SHARED mappings so shared alias coherence is preserved.
+bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target_prot) {
+  void* copy = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (copy == MAP_FAILED) return false;
+  memcpy(copy, at, len);
+  if (mprotect(copy, len, target_prot) != 0 ||
+      mremap(copy, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+    munmap(copy, len);
+    return false;
+  }
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  return true;
+}
+
+}  // namespace
+
 int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(a + size - addr);
   if (!len) return 0;
   if (!range_in_guest(addr, len)) return 1;
+  const bool ro_hit = overlaps_ro_cache(addr, len);
   if (prot & PROT_WRITE) note_ro_cache_write(addr, len);
+  memobj::Region cur_reg{};
+  const bool have_private_reg = ((ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC)) || (prot & PROT_EXEC)) &&
+                                memobj::region(addr, &cur_reg) && cur_reg.lo <= addr &&
+                                addr + len <= cur_reg.hi && !cur_reg.shared;
+  const bool was_exec_ro = ro_hit && (prot & PROT_WRITE) && !(prot & PROT_EXEC) &&
+                           len <= (4ull << 20) && have_private_reg && (cur_reg.prot & PROT_EXEC);
   memobj::on_protect(addr, len, prot);
-  return mprotect(reinterpret_cast<void*>(addr), len, prot) == 0 ? 0 : 2;  // KERN_PROTECTION_FAILURE
+  struct BumpOnExit {
+    ~BumpOnExit() { memobj::bump_maps_gen(); }
+  } bump;
+  void* at = reinterpret_cast<void*>(addr);
+  if (was_exec_ro) {
+    // Keep PROT_EXEC intact while a live private dyld_shared_cache code page is made writable
+    // so concurrent threads executing in the same 16 KiB page do not fault.
+    int rwx = prot | PROT_EXEC;
+    if (mprotect(at, len, rwx) == 0 || promote_private_exec_anon(at, addr, len, rwx)) return 0;
+  }
+  if (mprotect(at, len, prot) == 0) return 0;
+  // Recover from Android SELinux EACCES (FILE__EXECMOD) when restoring PROT_EXEC on a dirtied
+  // private file-backed mapping.
+  if (errno == EACCES && (prot & PROT_EXEC) && have_private_reg && len <= (16ull << 20)) {
+    if (cur_reg.prot & PROT_READ) {
+      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+    } else if (mprotect(at, len, PROT_READ) == 0) {
+      if (promote_private_exec_anon(at, addr, len, prot)) return 0;
+      mprotect(at, len, cur_reg.prot);
+    }
+  }
+  return 2;  // KERN_PROTECTION_FAILURE
 }
 
 int deallocate(uint64_t a, uint64_t size) {
@@ -372,6 +461,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n) {
     }
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  memobj::bump_maps_gen();
   return true;
 }
 
@@ -396,6 +486,7 @@ int64_t monotonic_ns() {
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   memobj::prepare_write(addr, len);
+  memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
   if (fd < 0) return false;
@@ -418,6 +509,7 @@ bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   }
   const bool ok = mmap(at, len, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
   if (!ok) mprotect(at, len, prot);
+  memobj::bump_maps_gen();
   close(fd);
   g_released_ns = monotonic_ns();
   g_holding = 0;
@@ -429,8 +521,10 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
   memobj::on_unmap(dst, len);
   note_ro_cache_write(dst, len);
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.
-  return mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
-                reinterpret_cast<void*>(dst)) != MAP_FAILED;
+  bool ok = mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
+                   reinterpret_cast<void*>(dst)) != MAP_FAILED;
+  memobj::bump_maps_gen();
+  return ok;
 }
 
 bool write_held(uint64_t addr) {

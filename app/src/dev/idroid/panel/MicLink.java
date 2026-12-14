@@ -13,6 +13,8 @@ import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.system.StructPollfd;
+import android.system.StructStat;
 import android.util.Log;
 import java.io.File;
 import java.io.FileDescriptor;
@@ -21,10 +23,12 @@ import java.io.IOException;
 final class MicLink {
     private static final String KEY = "guestMicrophone";
     static final int REQUEST = 396;
-    private static final String PCM = "private/var/idroid-mic-pcm";
-    private static final String DEMAND = "private/var/idroid-mic-demand";
+    private static final String PCM = "mic-pcm.fifo";
+    private static final String DEMAND = "mic-demand.fifo";
     private final MainActivity panel;
     private volatile Thread worker;
+    private final Object gate = new Object();
+    private FileDescriptor wakeWriter;  // guarded by gate
 
     static boolean optedIn(Context c) {
         return c.getSharedPreferences("panel", 0).getBoolean(KEY, false);
@@ -45,10 +49,10 @@ final class MicLink {
 
     MicLink(MainActivity panel) { this.panel = panel; }
 
-    static void prepare(File root) {
+    static void prepare(File home) {
         for (String name : new String[]{PCM, DEMAND}) {
             try {
-                Os.mkfifo(new File(root, name).getPath(), 0600);
+                Os.mkfifo(new File(home, name).getPath(), 0600);
             } catch (ErrnoException e) {
                 if (e.errno != OsConstants.EEXIST) Log.w("MicLink", "FIFO unavailable", e);
             }
@@ -56,28 +60,47 @@ final class MicLink {
     }
 
     void focus(boolean focused) {
-        if (!focused) {
-            Thread old = worker;
-            worker = null;
-            if (old != null) old.interrupt();
-        } else if (worker == null && Device.current(panel) == Device.PHONE) {
-            worker = new Thread(this::serve, "mic-link");
-            worker.start();
+        synchronized (gate) {
+            if (!focused) {
+                Thread old = worker;
+                worker = null;
+                if (old != null) old.interrupt();
+                // interrupt 不能保证唤醒 native poll。关闭写端让读端收到 POLLHUP。
+                close(wakeWriter);
+                wakeWriter = null;
+            } else if (worker == null && Device.current(panel) == Device.PHONE) {
+                worker = new Thread(this::serve, "mic-link");
+                worker.start();
+            }
         }
     }
 
-    private FileDescriptor pipe(String name, int mode) throws Exception {
-        File file = new File(panel.getFilesDir().getCanonicalFile(), "root/" + name);
-        if (!file.getCanonicalFile().equals(file.getAbsoluteFile())) throw new IOException("Unexpected path");
-        FileDescriptor fd = Os.open(file.getPath(), mode | OsConstants.O_CLOEXEC |
+    private static void close(FileDescriptor fd) {
+        if (fd != null) try { Os.close(fd); } catch (ErrnoException ignored) {}
+    }
+
+    private FileDescriptor pipe(String name) throws Exception {
+        // 宿主侧不进入客体文件系统。保持读写端以便在音频服务重启时继续等待。
+        File file = new File(panel.getFilesDir(), name);
+        FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_RDWR | OsConstants.O_CLOEXEC |
                 OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try {
-            if (!OsConstants.S_ISFIFO(Os.fstat(fd).st_mode)) throw new IOException("Expected pipe");
+            StructStat st = Os.fstat(fd);
+            if (!OsConstants.S_ISFIFO(st.st_mode) || st.st_uid != Os.getuid() ||
+                    st.st_nlink != 1 || (st.st_mode & 07777) != 0600)
+                throw new IOException("Expected private microphone pipe");
             return fd;
         } catch (Exception e) {
-            Os.close(fd);
+            close(fd);
             throw e;
         }
+    }
+
+    private static StructPollfd readable(FileDescriptor fd) {
+        StructPollfd p = new StructPollfd();
+        p.fd = fd;
+        p.events = (short) OsConstants.POLLIN;
+        return p;
     }
 
     private static int read(FileDescriptor fd, byte[] demand) throws Exception {
@@ -106,18 +129,24 @@ final class MicLink {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
             }
         } finally {
-            panel.runOnUiThread(() -> {
+            synchronized (gate) {
                 if (worker == current) worker = null;
-            });
+            }
         }
     }
 
     private void serveDemand() throws Exception {
         FileDescriptor demand = null, pcm = null;
         AudioRecord recorder = null;
-        try {
+        FileDescriptor[] wake;
+        synchronized (gate) {
             if (worker != Thread.currentThread()) return;
-            demand = pipe(DEMAND, OsConstants.O_RDONLY);
+            wake = Os.pipe();
+            wakeWriter = wake[1];
+        }
+        try {
+            demand = pipe(DEMAND);
+            StructPollfd[] wait = {readable(demand), readable(wake[0])};
             byte[] requests = new byte[65536];
             read(demand, requests); // 丢弃切到后台期间积累的请求。
             short[] samples = new short[480];
@@ -125,16 +154,17 @@ final class MicLink {
             long last = 0;
             boolean warned = false;
             while (worker == Thread.currentThread()) {
+                if (last == 0) {
+                    // 空闲时阻塞等待请求或失焦，麦克风关闭时仍能提示一次。
+                    Os.poll(wait, -1);
+                    if (worker != Thread.currentThread() || wait[1].revents != 0) return;
+                    if ((wait[0].revents & OsConstants.POLLIN) == 0) throw new IOException("Mic poll failed");
+                }
                 if (read(demand, requests) > 0) last = SystemClock.elapsedRealtime();
                 if (last != 0 && !enabled(panel)) {
                     if (!warned) {
                         warned = true;
                         panel.runOnUiThread(() -> Toast.makeText(panel, R.string.mic_off, Toast.LENGTH_LONG).show());
-                    }
-                    if (recorder == null) {
-                        Thread.sleep(200);
-                        last = 0;
-                        continue;
                     }
                     last = 0;
                 }
@@ -146,11 +176,11 @@ final class MicLink {
                         Os.close(pcm);
                         pcm = null;
                     }
-                    Thread.sleep(enabled(panel) ? 20 : 200);
+                    if (!enabled(panel)) Thread.sleep(200);
                     continue;
                 }
                 if (recorder == null) {
-                    pcm = pipe(PCM, OsConstants.O_RDWR);
+                    pcm = pipe(PCM);
                     // 上一段录音结束时宿主可能已多送了几帧，不能带入下一段。
                     read(pcm, requests);
                     Os.write(pcm, new byte[3840], 0, 3840);
@@ -178,13 +208,23 @@ final class MicLink {
                     data[4*i] = data[4*i+2] = (byte)v;
                     data[4*i+1] = data[4*i+3] = (byte)(v >> 8);
                 }
-                try { Os.write(pcm, data, 0, n * 4); }
-                catch (ErrnoException e) { if (e.errno != OsConstants.EAGAIN) throw e; }
+                // 只把最后一次非阻塞写入与失焦串行化，录音设备的启停不能阻塞 UI。
+                synchronized (gate) {
+                    if (worker != Thread.currentThread()) return;
+                    try { Os.write(pcm, data, 0, n * 4); }
+                    catch (ErrnoException e) { if (e.errno != OsConstants.EAGAIN) throw e; }
+                }
             }
         } finally {
+            synchronized (gate) {
+                // 失焦时写端可能已经关闭。
+                close(wakeWriter);
+                wakeWriter = null;
+            }
+            close(wake[0]);
+            close(pcm);
+            close(demand);
             if (recorder != null) recorder.release();
-            try { if (pcm != null) Os.close(pcm); } catch (ErrnoException ignored) {}
-            try { if (demand != null) Os.close(demand); } catch (ErrnoException ignored) {}
         }
     }
 }

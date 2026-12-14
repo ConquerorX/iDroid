@@ -33,7 +33,7 @@ import java.util.Locale;
  */
 final class Ui {
     final Activity a;
-    final int bg, card, line, textPrimary, textSecondary, accent, ok, warn, error;
+    final int bg, card, line, textPrimary, textSecondary, accent, ok, info, warn, error;
     /** The card's corner, and how tall a row stands. */
     private final int radius, rowHeight;
 
@@ -46,6 +46,7 @@ final class Ui {
         textSecondary = a.getColor(R.color.text_secondary);
         accent = a.getColor(R.color.accent);
         ok = a.getColor(R.color.ok);
+        info = a.getColor(R.color.info);
         warn = a.getColor(R.color.warn);
         error = a.getColor(R.color.error);
         radius = dp(12);
@@ -107,6 +108,14 @@ final class Ui {
 
     /** A card of rows, with a heading above it if one is given. Added to {@code body}. */
     LinearLayout card(LinearLayout body, String heading) {
+        return card(body, heading, 0);
+    }
+
+    /**
+     * The same card, its outline in {@code stroke} where that is not 0: the one the start
+     * notice is framed with, so that the page reads as one warning rather than two cards.
+     */
+    LinearLayout card(LinearLayout body, String heading, int stroke) {
         if (heading != null) {
             TextView h = label(body, heading.toUpperCase(Locale.getDefault()), 13, textSecondary);
             h.setPadding(dp(16), dp(24), dp(16), 0);
@@ -116,6 +125,7 @@ final class Ui {
         GradientDrawable bgDrawable = new GradientDrawable();
         bgDrawable.setColor(card);
         bgDrawable.setCornerRadius(radius);
+        if (stroke != 0) bgDrawable.setStroke(dp(2), stroke);
         g.setBackground(bgDrawable);
         g.setClipToOutline(true);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
@@ -194,7 +204,7 @@ final class Ui {
     void check(LinearLayout body, CharSequence label, String finding, int color) {
         LinearLayout row = new LinearLayout(a);
         TextView mark = new TextView(a);
-        mark.setText(color == ok ? "✓" : color == error ? "✕" : "!");
+        mark.setText(color == ok ? "✓" : color == error ? "✕" : color == info ? "i" : "!");
         mark.setTextColor(color);
         mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         mark.setTypeface(Typeface.DEFAULT_BOLD);
@@ -215,6 +225,25 @@ final class Ui {
         words.addView(f);
         row.addView(words, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         body.addView(row, wrap(dp(16)));
+    }
+
+    /**
+     * A row of a card that says something rather than going somewhere: its label and a line
+     * under it, with no chevron and nothing to tap (the start notice's "what to expect").
+     */
+    void noteRow(LinearLayout group, CharSequence title, CharSequence detail) {
+        separator(group);
+        LinearLayout r = new LinearLayout(a);
+        r.setOrientation(LinearLayout.VERTICAL);
+        r.setPadding(dp(16), dp(12), dp(16), dp(12));
+        TextView l = label(r, title, 16, textPrimary);
+        l.setTypeface(Typeface.DEFAULT_BOLD);
+        l.setText(words(title));
+        if (detail != null) {
+            TextView d = label(r, detail, 14, warn);
+            d.setText(words(detail));
+        }
+        group.addView(r);
     }
 
     /** A block of code: monospaced, selectable, on the card's own colour. */
