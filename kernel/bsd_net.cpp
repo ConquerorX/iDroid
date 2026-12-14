@@ -1148,6 +1148,10 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
   }
+  // Darwin PF_MULTIPATH (39): Multipath TCP, which Siri's and dictation's connections to
+  // Apple ask for. A plain TCP socket over IPv4 carries them; without it Network.framework
+  // gives up with EAFNOSUPPORT instead of falling back.
+  if (domain == 39 && type == SOCK_STREAM) return open_socket(2, type, protocol);
   // Local sockets: their addresses are paths under the root (Address).
   if (domain == 1) {
     if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET)
